@@ -12,6 +12,9 @@
         Evidence-backed param attacks · AraizCorp Security Research
 ```
 
+![ParamStrike execution](docs/images/paramstrike-demo.jpg)
+
+
 **ParamStrike** tests a parameter of an HTTP request against **LFI, RFI and SQLi** and
 only reports when it has **concrete, verifiable proof**. It is part of AraizCorp's
 research arsenal; **RedHarpoon is not available to the public** — ParamStrike is
