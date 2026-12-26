@@ -105,15 +105,25 @@ LFI_PROOFS = [
 
 
 # SSTI: engine-agnostic math probes. A hit means the template engine EVALUATED
-# our expression (7*7 -> 49), which is concrete proof of template injection.
+# our expression. Proof standard: TWO distinct expressions must both evaluate to
+# their exact products as STANDALONE tokens — a random token like "PSEk49AySkt"
+# (e.g. inside a Cloudflare challenge page) is NOT an evaluation.
 SSTI_PROBES = [
-    ("{{7*7}}", "{{ }} (Jinja2/Twig/Nunjucks)"),
-    ("${7*7}", "${ } (FreeMarker/Velocity/Thymeleaf)"),
-    ("<%= 7*7 %>", "<%= %> (ERB)"),
-    ("#{7*7}", "#{ } (JSF/Spring)"),
-    ("*{7*7}", "*{ } (Pebble)"),
+    ("{{7*7}}", "49", "{{ }} (Jinja2/Twig/Nunjucks)"),
+    ("${7*7}", "49", "${ } (FreeMarker/Velocity/Thymeleaf)"),
+    ("<%= 7*7 %>", "49", "<%= %> (ERB)"),
+    ("#{7*7}", "49", "#{ } (JSF/Spring)"),
+    ("*{7*7}", "49", "*{ } (Pebble)"),
+    ("{{11*11}}", "121", "{{ }} (Jinja2/Twig/Nunjucks)"),
+    ("${11*11}", "121", "${ } (FreeMarker/Velocity/Thymeleaf)"),
 ]
-SSTI_MARKER = "49"
+
+
+def _standalone_number(body: str, number: str) -> int:
+    """Index of `number` as a standalone token (not glued to alphanumerics), or -1."""
+    for m in re.finditer(r"(?<![A-Za-z0-9_.])" + re.escape(number) + r"(?![A-Za-z0-9_.])", body):
+        return m.start()
+    return -1
 
 @dataclass
 class Finding:
@@ -347,36 +357,172 @@ async def test_lfi(client, method, url, data, param, timeout, headers=None) -> l
 
 
 async def test_ssti(client, method, url, data, param, timeout, headers=None) -> list[Finding]:
-    """Template injection: report only if a math probe was EVALUATED (7*7 -> 49)."""
+    """Template injection: report only if math probes were EVALUATED.
+
+    Two distinct expressions must both appear as standalone tokens in the
+    response (e.g. 49 and 121). Anything else (a '49' inside a random token,
+    a Cloudflare challenge string...) is NOT proof.
+    """
     findings = []
     try:
         base_resp, _ = await _fetch(client, url, method, data, param, "paramstrike7", timeout, headers=headers)
         baseline = base_resp.text
     except httpx.HTTPError:
         baseline = ""
-    # baseline is dirty if our inert marker already sits next to a 49 — refuse to guess
-    if SSTI_MARKER in baseline:
-        return findings
-    for payload, syntax in SSTI_PROBES:
+
+    evaluated: list[tuple[str, str, str, str]] = []  # (payload, expected, syntax, snippet)
+    for payload, expected, syntax in SSTI_PROBES:
+        if any(expected == e for _, e, _, _ in evaluated):
+            continue  # already proven this product with another syntax
         try:
             resp, _ = await _fetch(client, url, method, data, param, payload, timeout, headers=headers)
         except httpx.HTTPError:
             continue
         body = resp.text
-        idx = body.find(SSTI_MARKER)
+        idx = _standalone_number(body, expected)
         if idx < 0:
             continue
-        # must be a NEW occurrence: length grew vs baseline or position shifted
-        if len(body) <= len(baseline) and baseline in body:
-            continue
+        if _standalone_number(baseline, expected) >= 0:
+            continue  # the number already sits in the baseline — not caused by us
         snippet = body[max(0, idx - 40):idx + 40].replace("\n", " ")
+        evaluated.append((payload, expected, syntax, snippet))
+
+    products = {e for _, e, _, _ in evaluated}
+    if len(evaluated) >= 2 and len(products) >= 2:
+        lines = [f"{p!r} -> {e} ({s})" for p, e, s, _ in evaluated[:3]]
         findings.append(Finding(
-            "SSTI", param, payload,
-            f"template evaluated {payload!r} -> {SSTI_MARKER} ({syntax}): ...{snippet}...",
+            "SSTI", param, ", ".join(p for p, _, _, _ in evaluated[:2]),
+            "template evaluated: " + "; ".join(lines) + f" ...{evaluated[0][3]}...",
             "template evaluation",
-            extra={"snippet": snippet, "syntax": syntax},
+            extra={"snippet": evaluated[0][3], "evaluations": lines},
         ))
-        break
+    return findings
+
+
+async def _raw_request(client: httpx.AsyncClient, method: str, url: str,
+                     data: dict | None, headers: dict | None,
+                     timeout: float) -> httpx.Response | None:
+    try:
+        return await client.request(method, url, data=data, headers=headers)
+    except httpx.HTTPError:
+        return None
+
+
+async def test_idor(client, method, url, data, param, timeout,
+                    headers_a: dict | None, headers_b: dict | None,
+                    idor_range: tuple[int, int] | None = None) -> list[Finding]:
+    """Broken access control: session B must read session A's resource.
+
+    Proof standard: identical (status, length) between session A and session B is a
+    confirmed read of another user's data; a range sweep reports exactly how many
+    foreign IDs return 200 for session B.
+    """
+    findings = []
+
+    async def fetch_as(headers: dict | None, value: str | None = None) -> httpx.Response | None:
+        if value is not None:
+            return (await _fetch(client, url, method, data, param, value, timeout, headers=headers))[0]
+        return await _raw_request(client, method, url, data, headers, timeout)
+
+    if idor_range is not None:
+        lo, hi = idor_range
+        total = hi - lo + 1
+        baseline = await fetch_as(headers_b)  # B on the URL as-is
+        hits: list[str] = []
+        denied = 0
+        for v in range(lo, hi + 1):
+            resp = await fetch_as(headers_b, str(v))
+            if resp is None:
+                continue
+            if resp.status_code != 200:
+                denied += 1
+                continue
+            if baseline and resp.text == baseline.text:
+                continue  # same object the URL already shows — not evidence of access to others
+            hits.append(str(v))
+        if hits:
+            ratio = len(hits) / total
+            two_sessions = headers_b is not None and headers_b != headers_a
+            if ratio >= 0.9:
+                # full-range readable: classic pattern for public-by-design
+                # sequential content (e.g. /writeups?id=1..N). Not proof of a
+                # broken control by itself — the authorization model decides.
+                findings.append(Finding(
+                    "IDOR? (sequential public enumeration)", param, f"{param}={lo}..{hi}",
+                    f"{len(hits)}/{total} IDs ({ratio:.0%}) return 200 with distinct content. "
+                    f"Pattern matches PUBLIC-BY-DESIGN content (writeups, products, posts). "
+                    f"Verify whether these objects should require authentication. If they are "
+                    f"meant to be private, this is a full broken-access-control; if public, "
+                    f"it is not a finding.",
+                    "authorization model check required",
+                    severity="MEDIUM",
+                    extra={"hits": hits[:20], "range": [lo, hi], "coverage": ratio},
+                ))
+            elif two_sessions:
+                findings.append(Finding(
+                    "IDOR (range sweep)", param, f"{param}={lo}..{hi}",
+                    f"session B retrieved {len(hits)} object(s) with foreign IDs "
+                    f"({denied} requests were denied — inconsistent access control): "
+                    f"{', '.join(hits[:10])}{'...' if len(hits) > 10 else ''}",
+                    "access control bypass",
+                    extra={"hits": hits, "range": [lo, hi], "denied": denied},
+                ))
+            elif denied > 0:
+                # Mixed 200/403 for an anonymous session: the app DOES enforce
+                # access control (it sent 403s) but skipped it on these objects.
+                # That inconsistency is hard evidence of broken access control.
+                findings.append(Finding(
+                    "IDOR (inconsistent access control)", param, f"{param}={lo}..{hi}",
+                    f"the app enforces auth on some IDs ({denied} requests returned 4xx) "
+                    f"but served {len(hits)} foreign objects to an ANONYMOUS session without "
+                    f"any check: {', '.join(hits[:10])}{'...' if len(hits) > 10 else ''}. "
+                    f"Because sibling IDs were denied, these are not public-by-design: "
+                    f"the authorization check is missing on specific objects.",
+                    "access control bypass (inconsistent enforcement)",
+                    extra={"hits": hits, "range": [lo, hi], "denied": denied},
+                ))
+            else:
+                findings.append(Finding(
+                    "IDOR? (range sweep — unauthenticated)", param, f"{param}={lo}..{hi}",
+                    f"anonymous session retrieved {len(hits)}/{total} objects with foreign IDs "
+                    f"and none were denied. If this content must be private, it is a finding; "
+                    f"if it is public, it is not. Provide --low-priv with a second session "
+                    f"to prove cross-user access.",
+                    "authorization model check required",
+                    severity="MEDIUM",
+                    extra={"hits": hits[:20], "range": [lo, hi], "coverage": ratio},
+                ))
+        return findings
+
+    resp_a = await fetch_as(headers_a)
+    resp_b = await fetch_as(headers_b)
+    if resp_a is None or resp_b is None:
+        return findings
+    if resp_b.status_code != 200:
+        return findings  # B cannot even reach it — no bypass to report
+    if resp_a.status_code == 200 and resp_a.text == resp_b.text:
+        snippet = resp_b.text[:200].replace("\n", " ")
+        two_sessions = headers_b is not None and headers_b != headers_a
+        if two_sessions:
+            findings.append(Finding(
+                "IDOR", param, "(same request, two sessions)",
+                f"session B (low-priv) received the SAME {len(resp_b.content)}-byte object as "
+                f"session A (status {resp_b.status_code}): {snippet}...",
+                "access control bypass",
+                extra={"size_b": len(resp_b.content)},
+            ))
+        else:
+            findings.append(Finding(
+                "IDOR? (unauthenticated read)", param, "(same request, anonymous)",
+                f"anonymous session received the {len(resp_b.content)}-byte object "
+                f"(status {resp_b.status_code}): {snippet}...\n"
+                "This only proves the resource does NOT require auth. If it should "
+                "(user profile, invoice, dashboard), it is broken access control; "
+                "if it is public content, it is not a finding.",
+                "authorization model check required",
+                severity="MEDIUM",
+                extra={"size_b": len(resp_b.content)},
+            ))
     return findings
 
 
@@ -420,7 +566,9 @@ def scan(
     https: Annotated[bool, typer.Option("--https", help="Force https scheme when using -r (default: http)")] = False,
     param: Annotated[str | None, typer.Option("--param", "-p", help="Parameter to test (default: every parameter found)")] = None,
     data: Annotated[str | None, typer.Option("--data", "-d", help="POST body, e.g. 'user=1&pass=2' (switches to POST)")] = None,
-    classes: Annotated[str, typer.Option("--classes", "-c", help="Comma list: sqli,lfi,rfi,ssti (default: all)")] = "sqli,lfi,rfi,ssti",
+    classes: Annotated[str, typer.Option("--classes", "-c", help="Comma list: sqli,lfi,rfi,ssti,idor (default: all)")] = "sqli,lfi,rfi,ssti,idor",
+    low_priv: Annotated[str | None, typer.Option("--low-priv", help="Session B for IDOR: 'Cookie: session=...' or 'Name: value' (repeated via comma)")] = None,
+    idor_range: Annotated[str | None, typer.Option("--idor-range", help="Range sweep for IDOR, e.g. '190-210' (needs --param)")] = None,
     timeout: Annotated[float, typer.Option("--timeout")] = 10.0,
     delay: Annotated[int, typer.Option("--delay", help="Seconds expected for time-based SQLi")] = 5,
     oob_port: Annotated[int, typer.Option("--oob-port", help="Port for the embedded RFI callback listener")] = 8888,
@@ -452,13 +600,46 @@ def scan(
         parsed = urllib.parse.urlsplit(url)
         found = [k for k, _ in urllib.parse.parse_qsl(parsed.query)]
 
-    params = [param] if param else found
+    params = [param.strip("\\")] if param else [p.strip("\\") for p in found]
     if not params:
         console.print("[red]No parameter found to test. Use --param, a URL with query string, or a -r request with parameters.[/red]")
         raise typer.Exit(1)
 
     enabled = {c.strip().lower() for c in classes.split(",")}
     proxy_arg = proxy if proxy else None
+
+    # --- IDOR setup: session B context ---
+    headers_b: dict | None = None
+    idor_rng: tuple[int, int] | None = None
+    idor_params: list[str] = []
+    if "idor" in enabled:
+        if low_priv:
+            headers_b = {}
+            for h in low_priv.split(","):
+                if ":" in h:
+                    k, v = h.split(":", 1)
+                    headers_b[k.strip()] = v.strip()
+        elif headers:
+            # default session B: strip auth material (anonymous request)
+            headers_b = {k: v for k, v in headers.items()
+                         if k.lower() not in ("cookie", "authorization", "x-api-key")}
+            console.print("[dim]IDOR: no --low-priv given, session B = same request without "
+                          "Cookie/Authorization (anonymous).[/dim]")
+        else:
+            headers_b = None  # fully anonymous URL
+        if idor_range:
+            try:
+                lo_s, hi_s = idor_range.split("-", 1)
+                idor_rng = (int(lo_s), int(hi_s))
+                if not param:
+                    console.print("[red]--idor-range needs --param to know which ID to sweep.[/red]")
+                    raise typer.Exit(1)
+                idor_params = [param]
+            except ValueError:
+                console.print("[red]--idor-range must look like '190-210'.[/red]")
+                raise typer.Exit(1)
+        else:
+            idor_params = params
 
     # --- WAF pre-check: always run before testing ---
     waf_hits: list[tuple[str, str, str]] = []
@@ -511,8 +692,9 @@ def scan(
         async with httpx.AsyncClient(verify=False, follow_redirects=False,
                                      proxy=proxy_arg, limits=limits) as client:
             for target_param in params:
-                console.print(f"[cyan]·[/cyan] Testing parameter [bold]{target_param}[/bold] "
-                              f"({method}) classes: {sorted(enabled)}")
+                from rich.markup import escape
+                console.print(f"[cyan]·[/cyan] Testing parameter [bold]{escape(target_param)}[/bold] "
+                              f"({method}) classes: [dim]{escape(str(sorted(enabled)))}[/dim]")
                 if "sqli" in enabled:
                     findings += await test_sqli(client, method, url, body, target_param,
                                                 timeout, delay, headers=headers)
@@ -522,6 +704,10 @@ def scan(
                 if "ssti" in enabled:
                     findings += await test_ssti(client, method, url, body, target_param,
                                               timeout, headers=headers)
+                if "idor" in enabled:
+                    for hp in idor_params:
+                        findings += await test_idor(client, method, url, body, hp,
+                                                      timeout, headers, headers_b, idor_rng)
         return findings
 
     oob = None
