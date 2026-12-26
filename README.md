@@ -1,6 +1,6 @@
 # ParamStrike
 
-![Category](https://img.shields.io/badge/OFFENSIVE-PARAMSTRIKE-red?style=for-the-badge) ![Python](https://img.shields.io/badge/PYTHON-3.9%2B-green?style=for-the-badge&logo=python&logoColor=white) ![Author](https://img.shields.io/badge/AUTHOR-PEDRO%20ARAIZ%20(ARAIZCORP)-1f2937?style=for-the-badge) [![Stars](https://img.shields.io/github/stars/araizcorp/ParamStrike?style=for-the-badge&color=gold)](https://github.com/araizcorp/ParamStrike/stargazers)
+![Category](https://img.shields.io/badge/ARAIZCORP-PARAMSTRIKE-red?style=for-the-badge) ![Python](https://img.shields.io/badge/PYTHON-3.9%2B-green?style=for-the-badge&logo=python&logoColor=white) ![Author](https://img.shields.io/badge/AUTHOR-PEDRO%20ARAIZ%20(ARAIZCORP)-1f2937?style=for-the-badge) [![Stars](https://img.shields.io/github/stars/araizcorp/ParamStrike?style=for-the-badge&color=gold)](https://github.com/araizcorp/ParamStrike/stargazers)
 
 
 ```text
@@ -11,9 +11,6 @@
                |___/
         Evidence-backed param attacks · AraizCorp Security Research
 ```
-
-![ParamStrike execution](docs/images/paramstrike-demo.jpg)
-
 
 **ParamStrike** tests a parameter of an HTTP request against **LFI, RFI and SQLi** and
 only reports when it has **concrete, verifiable proof**. It is part of AraizCorp's
@@ -32,6 +29,12 @@ published as a standalone, free tool.
 | SQLi time-based | Measured delay (SLEEP / pg_sleep / WAITFOR DELAY) equal to or greater than expected |
 | LFI | Real file content extracted (`root:*:0:0:`, `[boot loader]`, Windows hosts file, PHP source via `php://filter`) |
 | RFI | **Out-of-band** callback received on ParamStrike's built-in listener |
+| SSTI | The template **evaluated** the expression (`{{7*7}}` → `49` reflected where the baseline didn't have it) |
+
+Before any test runs, `scan` performs a **WAF pre-check**: it fires one offensive
+probe and fingerprints the response. If a WAF is detected (14 known signatures or a
+block heuristic), the report warns that **negative results are not trustworthy**
+and suggests bypass strategies (encoding, parameter pollution, verb tampering).
 
 If there is no proof, there is no finding: the report says so explicitly.
 
@@ -73,7 +76,23 @@ paramstrike scan "http://t/page.php?page=home" --classes lfi,sqli --json out.jso
 
 # Through Burp/ZAP
 paramstrike scan "http://t/page.php?id=1" --proxy http://127.0.0.1:8080
+
+# Detect the WAF before trusting any negative result
+paramstrike waf "http://t/index.php"
 ```
+
+## WAF detection (`waf` command)
+
+Sends a clean baseline request and one offensive probe (`UNION SELECT` +
+`<script>`), then:
+
+- Matches **14 WAF fingerprints** (Cloudflare, AWS WAF/CloudFront, Akamai,
+  Incapsula, F5 BIG-IP, Sucuri, ModSecurity CRS, Azure, Barracuda, FortiWeb,
+  NetScaler, DDoS-Guard, DenyALL, Varnish) against response headers **and** body.
+- Falls back to a **block heuristic**: probe answered with 403/406/419/429/501 or
+  a much smaller body than baseline → "generic/custom WAF".
+- If a WAF is found, it warns that **negative scan results are not trustworthy**
+  (the filter ate your payloads).
 
 ### Request file format (`-r`)
 
@@ -118,6 +137,9 @@ NAT).
 Part of [RedHarpoon](https://github.com/araizcorp) by AraizCorp Security Research —
 the private offensive-security mega-tool. Did it work for you? Star the repo:
 https://github.com/araizcorp
+
+![ParamStrike updated](docs/images/paramstrike-new.png)
+
 
 ---
 
