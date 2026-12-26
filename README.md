@@ -30,6 +30,14 @@ published as a standalone, free tool.
 | LFI | Real file content extracted (`root:*:0:0:`, `[boot loader]`, Windows hosts file, PHP source via `php://filter`) |
 | RFI | **Out-of-band** callback received on ParamStrike's built-in listener |
 | SSTI | The template **evaluated** the expression (`{{7*7}}` → `49` reflected where the baseline didn't have it) |
+| IDOR | Session B (low-priv) received the **same object** session A sees (same bytes) — or a range sweep shows **inconsistent enforcement** (some IDs 200, sibling IDs 403 for the anonymous session) |
+
+**Important nuance**: `IDOR?` findings (with a question mark, MEDIUM) mean *"the
+authorization model decides"* — e.g. a 95% coverage sweep matches public-by-design
+sequential content (writeups, posts). That is **not** claimed as a vulnerability.
+An `IDOR` finding (HIGH) requires either a two-session proof (`--low-priv`) or
+inconsistent access control (the app blocks sibling IDs but not these). Read the
+proof text: it states exactly which of the two patterns was observed and why.
 
 Before any test runs, `scan` performs a **WAF pre-check**: it fires one offensive
 probe and fingerprints the response. If a WAF is detected (14 known signatures or a
@@ -79,7 +87,22 @@ paramstrike scan "http://t/page.php?id=1" --proxy http://127.0.0.1:8080
 
 # Detect the WAF before trusting any negative result
 paramstrike waf "http://t/index.php"
+
+# IDOR: same request with a second (low-priv) session
+paramstrike scan -r request.txt -c idor --low-priv "Cookie: session=userB"
+paramstrike scan "http://t/profile.php?id=193" --idor-range 180-220 --param id
 ```
+
+### IDOR testing (`idor` class)
+
+`scan` fetches the request as **session A** (your `-r` headers) and as
+**session B** (`--low-priv "Name: value"` headers, repeatable via comma; if
+omitted, session B is the same request with Cookie/Authorization stripped —
+fully anonymous). A finding requires session B to receive the **same bytes**
+session A sees: that is a concrete read of another user's object, not a guess.
+With `--idor-range 190-210 --param id`, ParamStrike iterates the parameter and
+reports exactly how many foreign IDs return HTTP 200 for session B — the
+quantitative proof that makes a report undisputable.
 
 ## WAF detection (`waf` command)
 
